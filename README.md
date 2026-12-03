@@ -58,7 +58,8 @@ Failures are reported as `ConnectionError`: `.reset`, `.aborted`, `.closed`, `.c
 
 - UDP is decoded only when a `datagrams` handler is given. Each `InboundDatagram` carries `source`,
   `destination` and `payload`. Replies are built with `OutboundPacket(datagram:from:to:)`, and
-  `OutboundPacket(portUnreachable:)` answers a datagram with ICMP port unreachable.
+  `OutboundPacket(unreachable:rejecting:)` answers a datagram with ICMP network, host or port
+  unreachable.
 - ICMP and ICMPv6 echo requests are answered by the stack itself.
 - An IPv4 packet carrying any other protocol is answered with ICMP protocol unreachable; an IPv6
   packet with an unknown next header is answered with ICMPv6 parameter problem.

@@ -55,13 +55,35 @@ extension OutboundPacket {
         }
     }
 
-    public init?(portUnreachable datagram: InboundDatagram) {
+    public enum UnreachableReason: Sendable {
+        case network
+        case host
+        case port
+
+        var ipv4Code: UInt8 {
+            switch self {
+            case .network: 0
+            case .host: 1
+            case .port: 3
+            }
+        }
+
+        var ipv6Code: UInt8 {
+            switch self {
+            case .network: 0
+            case .host: 3
+            case .port: 4
+            }
+        }
+    }
+
+    public init?(unreachable reason: UnreachableReason, rejecting datagram: InboundDatagram) {
         let packet: OutboundPacket? = datagram.packet.withUnsafeBytes { quoted in
             switch (datagram.source.address, datagram.destination.address) {
             case (.v4(let source), .v4(let destination)):
-                ICMPMessage.error(type: 3, code: 3, quoting: quoted, from: destination, to: source)
+                ICMPMessage.error(type: 3, code: reason.ipv4Code, quoting: quoted, from: destination, to: source)
             case (.v6(let source), .v6(let destination)):
-                ICMPMessage.error(type: 1, code: 4, quoting: quoted, from: destination, to: source)
+                ICMPMessage.error(type: 1, code: reason.ipv6Code, quoting: quoted, from: destination, to: source)
             default:
                 nil
             }
