@@ -21,9 +21,9 @@ struct InboundBatch {
         self.decodesUDP = decodesUDP
     }
 
-    mutating func decode(_ packet: UnsafeRawBufferPointer) {
-        var decoder = PacketDecoder(decodesUDP: decodesUDP)
-        decoder.decode(packet)
+    mutating func decode(_ packet: InboundPacket) {
+        var decoder = PacketDecoder(decodesUDP: decodesUDP, owner: packet.owner)
+        decoder.decode(packet.bytes)
         if !decoder.output.isEmpty { control.append(contentsOf: decoder.output) }
         if let udp = decoder.udp { datagrams.append(udp) }
         if let tcp = decoder.tcp { add(tcp) }

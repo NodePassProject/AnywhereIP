@@ -8,6 +8,7 @@
 struct Segment: Equatable {
     struct Storage {
         var next: UnsafeMutablePointer<Storage>?
+        var buffer: UnsafeMutableRawPointer?
         var sequenceNumber: UInt32
         var length: Int
         var flags: TCPHeader.Flags
@@ -16,16 +17,8 @@ struct Segment: Equatable {
         var isQueued: Bool
     }
 
-    static let headroom = IPv6Header.length + TCPHeader.length + 8
+    static let payloadOffset = IPv6Header.length + TCPHeader.length
     static let capacity = Int(Constants.maximumSegmentSize)
-
-    static var bufferOffset: Int {
-        (MemoryLayout<Storage>.stride + 15) & ~15
-    }
-
-    static var stride: Int {
-        (bufferOffset + headroom + capacity + 15) & ~15
-    }
 
     let storage: UnsafeMutablePointer<Storage>
 
@@ -41,30 +34,75 @@ struct Segment: Equatable {
         storage.pointee.payloadSum
     }
 
+    var buffer: PacketBuffer? {
+        storage.pointee.buffer.map(PacketBuffer.init(base:))
+    }
+
+    private var writableBuffer: PacketBuffer {
+        if let buffer {
+            guard buffer.isShared else { return buffer }
+            let copy = PacketBufferPool.allocate()
+            (copy.bytes + Self.payloadOffset).copyMemory(from: buffer.bytes + Self.payloadOffset, byteCount: length)
+            storage.pointee.buffer = copy.base
+            buffer.release()
+            return copy
+        }
+        let buffer = PacketBufferPool.allocate()
+        storage.pointee.buffer = buffer.base
+        return buffer
+    }
+
+    func prepareForTransmission() -> PacketBuffer? {
+        storage.pointee.buffer == nil ? nil : writableBuffer
+    }
+
+    func adopt(_ buffer: PacketBuffer, length: Int, payloadSum: UInt16) {
+        releaseBuffer()
+        storage.pointee.buffer = buffer.base
+        storage.pointee.length = length
+        storage.pointee.payloadSum = payloadSum
+    }
+
+    func releaseBuffer() {
+        buffer?.release()
+        storage.pointee.buffer = nil
+    }
+
     func setPayload(_ bytes: UnsafeRawBufferPointer) {
+        let target = writableBuffer.bytes + Self.payloadOffset
+        UnsafeMutableRawBufferPointer(start: target, count: bytes.count).copyMemory(from: bytes)
         storage.pointee.length = bytes.count
-        let payload = self.payload
-        payload.copyMemory(from: bytes)
-        storage.pointee.payloadSum = InternetChecksum.partialSum(of: UnsafeRawBufferPointer(payload))
+        storage.pointee.payloadSum = InternetChecksum.partialSum(of: payload)
     }
 
     func truncatePayload(to count: Int) {
         storage.pointee.length = count
-        storage.pointee.payloadSum = InternetChecksum.partialSum(of: UnsafeRawBufferPointer(payload))
+        storage.pointee.payloadSum = InternetChecksum.partialSum(of: payload)
     }
 
     func appendPayload(_ bytes: UnsafeRawBufferPointer) {
-        let end = payload.baseAddress.unsafelyUnwrapped + length
+        let end = writableBuffer.bytes + Self.payloadOffset + length
         UnsafeMutableRawBufferPointer(start: end, count: bytes.count).copyMemory(from: bytes)
         truncatePayload(to: length + bytes.count)
     }
 
     func dropPayloadPrefix(_ count: Int) {
-        let payload = self.payload
-        let start = payload.baseAddress.unsafelyUnwrapped
-        start.copyMemory(from: start + count, byteCount: payload.count - count)
+        let remaining = length - count
         storage.pointee.sequenceNumber &+= UInt32(count)
-        truncatePayload(to: payload.count - count)
+        guard remaining > 0, count > 0 else {
+            truncatePayload(to: max(remaining, 0))
+            return
+        }
+        if let buffer, buffer.isShared {
+            let copy = PacketBufferPool.allocate()
+            (copy.bytes + Self.payloadOffset).copyMemory(from: buffer.bytes + Self.payloadOffset + count, byteCount: remaining)
+            storage.pointee.buffer = copy.base
+            buffer.release()
+        } else if let buffer {
+            let start = buffer.bytes + Self.payloadOffset
+            start.copyMemory(from: start + count, byteCount: remaining)
+        }
+        truncatePayload(to: remaining)
     }
 
     var flags: TCPHeader.Flags {
@@ -86,16 +124,9 @@ struct Segment: Equatable {
         nonmutating set { storage.pointee.next = newValue?.storage }
     }
 
-    var buffer: UnsafeMutableRawBufferPointer {
-        UnsafeMutableRawBufferPointer(start: UnsafeMutableRawPointer(storage) + Self.bufferOffset, count: Self.headroom + Self.capacity)
-    }
-
-    var payloadOffset: Int {
-        IPv6Header.length + TCPHeader.length + options.encodedLength
-    }
-
-    var payload: UnsafeMutableRawBufferPointer {
-        UnsafeMutableRawBufferPointer(rebasing: buffer[payloadOffset..<(payloadOffset + length)])
+    var payload: UnsafeRawBufferPointer {
+        guard let buffer, length > 0 else { return UnsafeRawBufferPointer(start: nil, count: 0) }
+        return UnsafeRawBufferPointer(start: buffer.bytes + Self.payloadOffset, count: length)
     }
 
     var tcpLength: UInt32 {

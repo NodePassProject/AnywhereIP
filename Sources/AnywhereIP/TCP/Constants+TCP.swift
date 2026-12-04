@@ -23,6 +23,8 @@ extension Constants {
     static let receiveChunkSize = 64 * 1024
     static let minimumReceiveChunkSize = 16 * 1024
     static let receiveSealDelay: UInt32 = 1
+    static let receiveHoldThreshold = 2048
+    static let receiveStoreSize = 4096
     static let coarseTimerThreshold: UInt32 = 10
     static let coarseTimerGranularity: UInt32 = 5
     static let resetWindow: UInt16 = 730

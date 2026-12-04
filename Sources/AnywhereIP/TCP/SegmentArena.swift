@@ -6,7 +6,7 @@
 //
 
 final class SegmentArena {
-    private static let chunkSlots = 4
+    private static let chunkSlots = 32
 
     private var chunks: [UnsafeMutableRawPointer] = []
     private var free: UnsafeMutablePointer<Segment.Storage>?
@@ -30,6 +30,7 @@ final class SegmentArena {
         free = storage.pointee.next
         outstanding += 1
         storage.pointee.next = nil
+        storage.pointee.buffer = nil
         storage.pointee.sequenceNumber = sequenceNumber
         storage.pointee.length = 0
         storage.pointee.flags = flags
@@ -41,10 +42,7 @@ final class SegmentArena {
 
     func recycle(_ segment: Segment) {
         segment.isQueued = false
-        release(segment)
-    }
-
-    func release(_ segment: Segment) {
+        segment.releaseBuffer()
         outstanding -= 1
         segment.storage.pointee.next = free
         free = segment.storage
@@ -61,17 +59,17 @@ final class SegmentArena {
     }
 
     private func grow() {
-        let chunk = UnsafeMutableRawPointer.allocate(byteCount: Self.chunkSlots * Segment.stride, alignment: 16)
+        let chunk = UnsafeMutableRawPointer.allocate(byteCount: Self.chunkSlots * MemoryLayout<Segment.Storage>.stride, alignment: MemoryLayout<Segment.Storage>.alignment)
         chunks.append(chunk)
         thread(chunk)
     }
 
     private func thread(_ chunk: UnsafeMutableRawPointer) {
         for index in stride(from: Self.chunkSlots - 1, through: 0, by: -1) {
-            free = (chunk + index * Segment.stride).initializeMemory(
+            free = (chunk + index * MemoryLayout<Segment.Storage>.stride).initializeMemory(
                 as: Segment.Storage.self,
                 to: Segment.Storage(
-                    next: free, sequenceNumber: 0, length: 0,
+                    next: free, buffer: nil, sequenceNumber: 0, length: 0,
                     flags: [], options: TCPHeader.Options(), payloadSum: 0, isQueued: false
                 )
             )

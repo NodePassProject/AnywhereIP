@@ -8,35 +8,41 @@
 import Foundation
 
 struct ReceiveBuffer {
-    private var chunks: [Data] = []
+    private var chunks: [ReceivedChunk] = []
     private var offset = 0
     private var isTailSealed = false
+    private var store: ByteStore?
     private(set) var unsealedSince: UInt32?
 
     var unreadByteCount: Int {
-        chunks[offset...].reduce(0) { $0 + $1.count }
+        chunks[offset...].reduce(0) { $0 + $1.byteCount }
     }
 
     func hasReadableChunk(flushing: Bool) -> Bool {
         offset < chunks.count && (flushing || isTailSealed || offset < chunks.count - 1)
     }
 
-    mutating func append(_ bytes: UnsafeRawBufferPointer, push: Bool, ticks: UInt32, limit: Int) {
-        guard let base = bytes.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+    mutating func append(_ bytes: UnsafeRawBufferPointer, owner: Unmanaged<NSData>?, push: Bool, ticks: UInt32, limit: Int) {
+        guard !bytes.isEmpty else { return }
         let limit = max(limit, Int(Constants.maximumSegmentSize) * 2)
-        if offset < chunks.count, !isTailSealed, chunks[chunks.count - 1].count + bytes.count <= limit {
-            chunks[chunks.count - 1].append(base, count: bytes.count)
-        } else if push {
-            chunks.append(Data(bytes: base, count: bytes.count))
-            unsealedSince = nil
-        } else {
-            var chunk = Data(capacity: limit)
-            chunk.append(base, count: bytes.count)
-            chunks.append(chunk)
+        if offset == chunks.count || isTailSealed || chunks[chunks.count - 1].byteCount + bytes.count > limit {
+            chunks.append(ReceivedChunk())
+            store = nil
             unsealedSince = nil
         }
-        if push || chunks[chunks.count - 1].count > limit - Int(Constants.maximumSegmentSize) {
+        let tail = chunks.count - 1
+        if let owner, bytes.count >= Constants.receiveHoldThreshold {
+            chunks[tail].hold(bytes, owner: owner)
+        } else {
+            if (store?.remaining ?? 0) < bytes.count {
+                let capacity = push ? bytes.count : (chunks[tail].byteCount == 0 ? limit : max(bytes.count, Constants.receiveStoreSize))
+                store = ByteStore(capacity: capacity)
+            }
+            chunks[tail].copy(bytes, into: store.unsafelyUnwrapped)
+        }
+        if push || chunks[tail].byteCount > limit - Int(Constants.maximumSegmentSize) {
             isTailSealed = true
+            store = nil
             unsealedSince = nil
         } else {
             isTailSealed = false
@@ -46,12 +52,14 @@ struct ReceiveBuffer {
 
     mutating func seal() {
         isTailSealed = offset < chunks.count
+        if isTailSealed { store = nil }
         unsealedSince = nil
     }
 
-    mutating func next(flushing: Bool) -> Data? {
+    mutating func next(flushing: Bool) -> ReceivedChunk? {
         guard hasReadableChunk(flushing: flushing) else { return nil }
         let chunk = chunks[offset]
+        chunks[offset] = ReceivedChunk()
         offset += 1
         if offset == chunks.count {
             removeAll(keepingCapacity: true)
@@ -66,6 +74,7 @@ struct ReceiveBuffer {
         chunks.removeAll(keepingCapacity: keepingCapacity)
         offset = 0
         isTailSealed = false
+        store = nil
         unsealedSince = nil
     }
 }

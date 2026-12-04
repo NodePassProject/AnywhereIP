@@ -12,9 +12,11 @@ struct PacketDecoder {
     var udp: InboundDatagram?
     var output: [OutboundPacket] = []
     private let decodesUDP: Bool
+    private let owner: Unmanaged<NSData>?
 
-    init(decodesUDP: Bool) {
+    init(decodesUDP: Bool, owner: Unmanaged<NSData>? = nil) {
         self.decodesUDP = decodesUDP
+        self.owner = owner
     }
 
     mutating func deliverTCP(_ segment: UnsafeRawBufferPointer, source: IPAddress, destination: IPAddress) {
@@ -23,7 +25,8 @@ struct PacketDecoder {
             key: ConnectionKey(remote: IPEndpoint(address: source, port: header.sourcePort), local: IPEndpoint(address: destination, port: header.destinationPort)),
             header: header,
             options: UnsafeRawBufferPointer(rebasing: segment[TCPHeader.length..<header.dataOffset]),
-            payload: UnsafeRawBufferPointer(rebasing: segment[header.dataOffset...])
+            payload: UnsafeRawBufferPointer(rebasing: segment[header.dataOffset...]),
+            owner: owner
         )
     }
 

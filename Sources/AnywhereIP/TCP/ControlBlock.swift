@@ -138,6 +138,8 @@ final class ControlBlock {
     }
 
     deinit {
+        while let segment = unsent.removeFirst() { arena.recycle(segment) }
+        while let segment = unacked.removeFirst() { arena.recycle(segment) }
         releaseGrowth()
     }
 
@@ -170,6 +172,63 @@ final class ControlBlock {
         let tailRoom = min(unsentOversize, max(0, segmentSize - (unsent.last?.length ?? segmentSize)))
         let queueRoom = max(0, sendQueueLimit - sendQueueLength) * segmentSize + tailRoom
         return min(byteCount, Int(sndBuf), queueRoom)
+    }
+
+    struct SendCapacity {
+        let byteCount: Int
+        let segmentSize: Int
+        let threshold: Int
+    }
+
+    struct FilledBuffer {
+        let buffer: PacketBuffer
+        let count: Int
+        let payloadSum: UInt16
+    }
+
+    var fillableByteCount: Int {
+        guard isAttached, acceptsData else { return 0 }
+        return min(Int(sndBuf), max(0, sendQueueLimit - sendQueueLength) * sendSegmentSize)
+    }
+
+    func sendCapacity(for demand: Int) -> SendCapacity {
+        var capacity = measureCapacity(for: demand)
+        if capacity.byteCount < capacity.threshold, isAttached, acceptsData, growSendBuffer() {
+            capacity = measureCapacity(for: demand)
+        }
+        return capacity
+    }
+
+    private func measureCapacity(for demand: Int) -> SendCapacity {
+        let segmentSize = sendSegmentSize
+        let ceiling = min(Int(sendBufferLimit), sendQueueLimit * segmentSize)
+        return SendCapacity(byteCount: fillableByteCount, segmentSize: segmentSize, threshold: max(1, min(demand, ceiling / 2)))
+    }
+
+    func enqueue(_ filled: [FilledBuffer]) -> Bool {
+        guard isAttached, acceptsData, let last = filled.last else { return false }
+        var length = 0
+        for item in filled { length += item.count }
+        guard length <= Int(sndBuf), sendQueueLength + filled.count <= sendQueueLimit else { return false }
+        var position: UInt32 = 0
+        for item in filled {
+            let segment = arena.allocate(sequenceNumber: sndLbb &+ position, flags: [])
+            segment.adopt(item.buffer, length: item.count, payloadSum: item.payloadSum)
+            unsent.append(segment)
+            position &+= UInt32(item.count)
+        }
+        unsent.last.unsafelyUnwrapped.flags.insert(.psh)
+        unsentOversize = max(0, sendSegmentSize - last.count)
+        sndLbb &+= UInt32(length)
+        sndBuf -= UInt32(length)
+        return true
+    }
+
+    private var acceptsData: Bool {
+        switch state {
+        case .synReceived, .established, .closeWait: true
+        default: false
+        }
     }
 
     var sendQueueLimit: Int {
@@ -310,12 +369,7 @@ final class ControlBlock {
     }
 
     private func enqueue(_ bytes: UnsafeRawBufferPointer) -> Bool {
-        switch state {
-        case .synReceived, .established, .closeWait:
-            break
-        default:
-            return false
-        }
+        guard acceptsData else { return false }
         let length = bytes.count
         guard length > 0 else { return true }
         guard length <= Int(sndBuf) else { return false }
@@ -766,7 +820,7 @@ final class ControlBlock {
         }
     }
 
-    func input(header: TCPHeader, options: UnsafeRawBufferPointer, payload: UnsafeRawBufferPointer) {
+    func input(header: TCPHeader, options: UnsafeRawBufferPointer, payload: UnsafeRawBufferPointer, owner: Unmanaged<NSData>? = nil) {
         let seqno = header.sequenceNumber
         let ackno = header.acknowledgmentNumber
         let segmentFlags = header.flags
@@ -886,7 +940,7 @@ final class ControlBlock {
                 terminate(sendingReset: true, error: nil)
                 return
             }
-            stack.receive(data, push: received.contains(.push))
+            stack.receive(data, owner: owner, push: received.contains(.push))
             if state == .closed { return }
         }
         if !contiguousDeliveries.isEmpty {

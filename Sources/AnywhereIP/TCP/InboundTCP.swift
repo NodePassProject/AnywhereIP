@@ -12,4 +12,5 @@ struct InboundTCP: @unchecked Sendable {
     let header: TCPHeader
     let options: UnsafeRawBufferPointer
     let payload: UnsafeRawBufferPointer
+    let owner: Unmanaged<NSData>?
 }

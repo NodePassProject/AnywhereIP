@@ -138,6 +138,10 @@ public final class IPStack: Sendable {
     }
 
     public func input(_ packets: [UnsafeRawBufferPointer]) {
+        input(packets.map(InboundPacket.init))
+    }
+
+    public func input(_ packets: [InboundPacket]) {
         guard let generation = liveGeneration(), !packets.isEmpty else { return }
         var batch = InboundBatch(decodesUDP: datagramHandler != nil)
         for packet in packets { batch.decode(packet) }

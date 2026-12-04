@@ -64,6 +64,18 @@ public final class Stream: Sendable {
             case .finished, .failure: false
             }
         }
+
+        var isFinished: Bool {
+            switch self {
+            case .finished: true
+            case .wait, .failure: false
+            }
+        }
+    }
+
+    private struct Grant: Sendable {
+        let byteCount: Int
+        let segmentSize: Int
     }
 
     private struct State {
@@ -90,6 +102,7 @@ public final class Stream: Sendable {
         var pending: [Data] = []
         var pendingOffset = 0
         var pendingBytes = 0
+        var capacityDemand = 0
         var reader = Waiter()
         var writer = Waiter()
         var acknowledger = Waiter()
@@ -146,7 +159,10 @@ public final class Stream: Sendable {
         }
 
         mutating func wakeWriters() {
-            if ended || closing || sendingFinished || pendingLimit - pendingBytes >= writeThreshold,
+            let writable = capacityDemand > 0
+                ? pendingBytes == 0 && core.fillableByteCount >= capacityDemand
+                : pendingLimit - pendingBytes >= writeThreshold
+            if ended || closing || sendingFinished || writable,
                let continuation = writer.signal() {
                 publications.append(.wake(continuation))
             }
@@ -186,10 +202,10 @@ public final class Stream: Sendable {
                     } else {
                         publications.append(.output(packet))
                     }
-                case .received(let bytes, let push):
-                    if !ended { absorb(bytes, push: push) }
+                case .received(let bytes, let owner, let push):
+                    if !ended { absorb(bytes, owner: owner, push: push) }
                 case .receivedBuffered(let data, let push):
-                    if !ended { data.withUnsafeBytes { absorb($0, push: push) } }
+                    if !ended { data.withUnsafeBytes { absorb($0, owner: nil, push: push) } }
                 case .acknowledged: wakeWriters()
                 case .ready:
                     if case .handshake = admission {
@@ -206,8 +222,8 @@ public final class Stream: Sendable {
             }
         }
 
-        mutating func absorb(_ bytes: UnsafeRawBufferPointer, push: Bool) {
-            input.append(bytes, push: push, ticks: core.stack.ticks, limit: receiveChunkLimit)
+        mutating func absorb(_ bytes: UnsafeRawBufferPointer, owner: Unmanaged<NSData>?, push: Bool) {
+            input.append(bytes, owner: owner, push: push, ticks: core.stack.ticks, limit: receiveChunkLimit)
             if input.hasReadableChunk(flushing: false) { wakeReaders() }
         }
 
@@ -267,11 +283,11 @@ public final class Stream: Sendable {
             }
         }
 
-        mutating func read() -> Outcome<Data?> {
+        mutating func read() -> Outcome<ReceivedChunk?> {
             if closing { return .finished(nil) }
-            if case .accepted = admission, let data = input.next(flushing: receivedFIN || ended) {
-                deliveredBytes += data.count
-                return .finished(data)
+            if case .accepted = admission, let chunk = input.next(flushing: receivedFIN || ended) {
+                deliveredBytes += chunk.byteCount
+                return .finished(chunk)
             }
             if let failure { return .failure(failure) }
             if ended || receivedFIN { return .finished(nil) }
@@ -280,6 +296,7 @@ public final class Stream: Sendable {
 
         mutating func write(_ data: Data, from offset: inout Int) -> Outcome<Void> {
             guard !ended, !closing, !sendingFinished else { return .failure(failure ?? .closed) }
+            capacityDemand = 0
             while offset < data.count {
                 let count = min(data.count - offset, pendingLimit - pendingBytes)
                 guard count > 0 else { return .wait }
@@ -291,6 +308,35 @@ public final class Stream: Sendable {
                 guard !ended else { break }
             }
             return offset == data.count ? .finished(()) : .failure(failure ?? .closed)
+        }
+
+        mutating func grant(_ limit: Int) -> Outcome<Grant> {
+            guard !ended, !closing, !sendingFinished else { return .failure(failure ?? .closed) }
+            if pendingBytes > 0 {
+                pump()
+                guard !ended else { return .failure(failure ?? .closed) }
+            }
+            guard pendingBytes == 0 else {
+                capacityDemand = 1
+                return .wait
+            }
+            let capacity = core.sendCapacity(for: limit)
+            guard capacity.byteCount >= capacity.threshold else {
+                capacityDemand = capacity.threshold
+                return .wait
+            }
+            capacityDemand = 0
+            var byteCount = min(limit, capacity.byteCount)
+            if byteCount > capacity.segmentSize { byteCount -= byteCount % capacity.segmentSize }
+            return .finished(Grant(byteCount: byteCount, segmentSize: capacity.segmentSize))
+        }
+
+        mutating func commit(_ filled: [ControlBlock.FilledBuffer]) -> ConnectionError? {
+            writer.hold(false)
+            guard !filled.isEmpty else { return nil }
+            guard !ended, !closing, !sendingFinished, core.enqueue(filled) else { return failure ?? .closed }
+            core.output()
+            return nil
         }
 
         func acknowledgment() -> Outcome<Void> {
@@ -412,7 +458,7 @@ public final class Stream: Sendable {
         }
     }
 
-    private func perform<Value: Sendable>(_ role: Role, _ step: (inout State) -> Outcome<Value>) async throws -> Value {
+    private func perform<Value: Sendable>(_ role: Role, keepingHold: Bool = false, _ step: (inout State) -> Outcome<Value>) async throws -> Value {
         var claimed = false
         defer {
             if claimed { state.withLock { $0.withWaiter(role) { $0.hold(false) } } }
@@ -426,7 +472,7 @@ public final class Stream: Sendable {
                 }
                 let outcome = step(&state)
                 claimed = outcome.isWaiting
-                state.withWaiter(role) { $0.hold(claimed) }
+                state.withWaiter(role) { $0.hold(claimed || (keepingHold && outcome.isFinished)) }
                 return outcome
             }
             switch outcome {
@@ -472,7 +518,7 @@ public final class Stream: Sendable {
                 if core.state == .timeWait {
                     core.timeWaitInput(header: packet.header, payloadCount: packet.payload.count)
                 } else {
-                    core.input(header: packet.header, options: packet.options, payload: packet.payload)
+                    core.input(header: packet.header, options: packet.options, payload: packet.payload, owner: packet.owner)
                 }
                 state.harvest()
             }
@@ -568,8 +614,53 @@ public final class Stream: Sendable {
         try await perform(.writer) { $0.write(data, from: &offset) }
     }
 
-    public func receive() async throws -> Data? {
+    public func send(upTo byteCount: Int, filling fill: (UnsafeMutableBufferPointer<iovec>) throws -> Int) async throws -> Int {
+        guard byteCount > 0 else { return 0 }
+        let grant = try await perform(.writer, keepingHold: true) { $0.grant(byteCount) }
+        var buffers: [PacketBuffer] = []
+        PacketBufferPool.allocate((grant.byteCount + grant.segmentSize - 1) / grant.segmentSize, into: &buffers)
+        let count: Int
+        do {
+            count = try withUnsafeTemporaryAllocation(of: iovec.self, capacity: buffers.count) { vectors in
+                var remaining = grant.byteCount
+                for (index, buffer) in buffers.enumerated() {
+                    let length = min(remaining, grant.segmentSize)
+                    vectors.initializeElement(at: index, to: iovec(iov_base: buffer.bytes + Segment.payloadOffset, iov_len: length))
+                    remaining -= length
+                }
+                return min(max(try fill(vectors), 0), grant.byteCount)
+            }
+        } catch {
+            for buffer in buffers { buffer.release() }
+            state.withLock { $0.writer.hold(false) }
+            throw error
+        }
+        var filled: [ControlBlock.FilledBuffer] = []
+        filled.reserveCapacity(buffers.count)
+        var remaining = count
+        for buffer in buffers {
+            let length = min(remaining, grant.segmentSize)
+            guard length > 0 else {
+                buffer.release()
+                continue
+            }
+            let payload = UnsafeRawBufferPointer(start: buffer.bytes + Segment.payloadOffset, count: length)
+            filled.append(ControlBlock.FilledBuffer(buffer: buffer, count: length, payloadSum: InternetChecksum.partialSum(of: payload)))
+            remaining -= length
+        }
+        if let failure = update({ $0.commit(filled) }) {
+            for item in filled { item.buffer.release() }
+            throw failure
+        }
+        return count
+    }
+
+    public func receiveChunk() async throws -> ReceivedChunk? {
         try await perform(.reader) { $0.read() }
+    }
+
+    public func receive() async throws -> Data? {
+        try await receiveChunk()?.data()
     }
 
     public func didConsume(_ byteCount: Int) {
