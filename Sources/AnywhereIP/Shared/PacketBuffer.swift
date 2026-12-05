@@ -19,10 +19,6 @@ struct PacketBuffer: Equatable, @unchecked Sendable {
         self.base = base
     }
 
-    init(containing bytes: UnsafeMutableRawPointer, at offset: Int) {
-        base = bytes - offset - Self.headerSize
-    }
-
     var bytes: UnsafeMutableRawPointer {
         base + Self.headerSize
     }
