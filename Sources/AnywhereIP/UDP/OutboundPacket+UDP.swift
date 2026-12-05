@@ -8,51 +8,59 @@
 import Foundation
 
 extension OutboundPacket {
+    static let datagramCapacity = PacketBuffer.capacity - IPv6Header.length - UDPHeader.length
+
     public init?(datagram payload: Data, from source: IPEndpoint, to destination: IPEndpoint) {
-        let udpLength = UDPHeader.length + payload.count
+        guard payload.count <= Self.datagramCapacity else { return nil }
+        self.init(datagramFrom: source, to: destination) { buffer in
+            payload.withUnsafeBytes { buffer.copyMemory(from: $0) }
+            return payload.count
+        }
+    }
+
+    public init?(
+        datagramFrom source: IPEndpoint,
+        to destination: IPEndpoint,
+        filling fill: (UnsafeMutableRawBufferPointer) throws -> Int?
+    ) rethrows {
+        let buffer = PacketBufferPool.allocate()
+        defer { buffer.release() }
+        let transport = buffer.bytes + IPv6Header.length
+        let payload = UnsafeMutableRawBufferPointer(start: transport + UDPHeader.length, count: Self.datagramCapacity)
+        guard let filled = try fill(payload) else { return nil }
+        let udpLength = UDPHeader.length + min(max(filled, 0), Self.datagramCapacity)
+        let udp = UnsafeMutableRawBufferPointer(start: transport, count: udpLength)
+        UDPHeader(sourcePort: source.port, destinationPort: destination.port, totalLength: udpLength).write(to: udp)
         let ipLength: Int
         switch (source.address, destination.address) {
-        case (.v4, .v4):
+        case (.v4(let sourceAddress), .v4(let destinationAddress)):
             ipLength = IPv4Header.length
-            guard ipLength + udpLength <= 0xFFFF else { return nil }
-        case (.v6, .v6):
+            IPv4Header(
+                totalLength: ipLength + udpLength,
+                timeToLive: Constants.hopLimit,
+                protocol: 17,
+                source: sourceAddress,
+                destination: destinationAddress,
+                identification: PacketIdentification.next()
+            ).write(to: UnsafeMutableRawBufferPointer(start: transport - ipLength, count: ipLength))
+        case (.v6(let sourceAddress), .v6(let destinationAddress)):
             ipLength = IPv6Header.length
-            guard udpLength <= 0xFFFF else { return nil }
-        default:
-            return nil
-        }
-        self.init(byteCount: ipLength + udpLength, isIPv6: source.address.isIPv6) { packet in
-            switch (source.address, destination.address) {
-            case (.v4(let sourceAddress), .v4(let destinationAddress)):
-                IPv4Header(
-                    totalLength: ipLength + udpLength,
-                    timeToLive: Constants.hopLimit,
-                    protocol: 17,
-                    source: sourceAddress,
-                    destination: destinationAddress,
-                    identification: PacketIdentification.next()
-                ).write(to: packet)
-            case (.v6(let sourceAddress), .v6(let destinationAddress)):
-                IPv6Header(
-                    payloadLength: udpLength,
-                    nextHeader: 17,
-                    hopLimit: Constants.hopLimit,
-                    source: sourceAddress,
-                    destination: destinationAddress
-                ).write(to: packet)
-            default:
-                return
-            }
-            let udp = UnsafeMutableRawBufferPointer(rebasing: packet[ipLength...])
-            UDPHeader(sourcePort: source.port, destinationPort: destination.port, totalLength: udpLength).write(to: udp)
-            payload.withUnsafeBytes { UnsafeMutableRawBufferPointer(rebasing: udp[UDPHeader.length...]).copyMemory(from: $0) }
-            guard ipLength == IPv6Header.length else { return }
+            IPv6Header(
+                payloadLength: udpLength,
+                nextHeader: 17,
+                hopLimit: Constants.hopLimit,
+                source: sourceAddress,
+                destination: destinationAddress
+            ).write(to: UnsafeMutableRawBufferPointer(start: transport - ipLength, count: ipLength))
             var checksum = InternetChecksum()
             checksum.update(pseudoHeaderFor: source.address, destination: destination.address, protocol: 17, length: udpLength)
             checksum.update(bufferPointer: UnsafeRawBufferPointer(udp))
             let value = checksum.finalize()
             udp.storeBytes(of: value == 0 ? .max : value, toByteOffset: 6, as: UInt16.self)
+        default:
+            return nil
         }
+        self.init(buffer: buffer, length: ipLength + udpLength, isIPv6: ipLength == IPv6Header.length)
     }
 
     public enum UnreachableReason: Sendable {
