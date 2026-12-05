@@ -50,9 +50,9 @@ final class Context {
         effects.append(.packet(packet))
     }
 
-    func transmit(_ segment: Segment, acknowledgmentNumber: UInt32, window: UInt16) {
+    func transmit(_ segment: Segment, options: TCPHeader.Options = TCPHeader.Options(), acknowledgmentNumber: UInt32, window: UInt16) {
         defer { if !segment.isQueued { arena.recycle(segment) } }
-        let headerLength = template.headerLength + TCPHeader.length + segment.options.encodedLength
+        let headerLength = template.headerLength + TCPHeader.length + options.encodedLength
         guard let buffer = segment.prepareForTransmission() else {
             effects.append(
                 .packet(
@@ -62,7 +62,7 @@ final class Context {
                             sequenceNumber: segment.sequenceNumber,
                             acknowledgmentNumber: acknowledgmentNumber,
                             flags: segment.flags,
-                            options: segment.options,
+                            options: options,
                             window: window,
                             payloadLength: 0,
                             payloadSum: 0
@@ -78,7 +78,7 @@ final class Context {
             sequenceNumber: segment.sequenceNumber,
             acknowledgmentNumber: acknowledgmentNumber,
             flags: segment.flags,
-            options: segment.options,
+            options: options,
             window: window,
             payloadLength: segment.length,
             payloadSum: segment.payloadSum

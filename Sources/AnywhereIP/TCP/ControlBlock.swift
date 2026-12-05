@@ -28,6 +28,7 @@ final class ControlBlock {
         static let receiveClosed = Flags(rawValue: 0x10)
         static let fin = Flags(rawValue: 0x20)
         static let windowScale = Flags(rawValue: 0x100)
+        static let selectiveAcknowledgment = Flags(rawValue: 0x200)
         static let rto = Flags(rawValue: 0x800)
     }
 
@@ -105,10 +106,12 @@ final class ControlBlock {
         var push: Bool
 
         var tcpLength: UInt32 { UInt32(payload.count) + (hasFIN ? 1 : 0) }
+        var dataEnd: UInt32 { sequenceNumber &+ UInt32(payload.count) }
     }
 
     private var outOfOrder: [OutOfOrderSegment] = []
     private var outOfOrderBytes = 0
+    private var selectiveBlocks: [TCPHeader.SelectiveBlock] = []
     private var contiguousDeliveries: [(payload: Data, push: Bool)] = []
     private static let fastTurnoverNanoseconds: UInt64 = 2_000_000
     private static let turnoversBeforeGrowth: UInt8 = 4
@@ -339,19 +342,27 @@ final class ControlBlock {
             rcvWnd = windowLimit
             rcvAnnWnd = windowLimit
         }
+        if options.permitsSelectiveAcknowledgment {
+            flags.insert(.selectiveAcknowledgment)
+        }
     }
 
-    func sendSynAck() {
+    private var synchronizeOptions: TCPHeader.Options {
         var options = TCPHeader.Options(maximumSegmentSize: effectiveSendMSS(Constants.maximumSegmentSize))
         if flags.contains(.windowScale) {
             options.windowScale = Constants.receiveScale
         }
-        enqueueControl(flags: [.syn, .ack], options: options)
+        options.permitsSelectiveAcknowledgment = flags.contains(.selectiveAcknowledgment)
+        return options
+    }
+
+    func sendSynAck() {
+        enqueueControl(flags: [.syn, .ack])
         output()
     }
 
-    private func enqueueControl(flags controlFlags: TCPHeader.Flags, options: TCPHeader.Options = TCPHeader.Options()) {
-        unsent.append(arena.allocate(sequenceNumber: sndLbb, flags: controlFlags, options: options))
+    private func enqueueControl(flags controlFlags: TCPHeader.Flags) {
+        unsent.append(arena.allocate(sequenceNumber: sndLbb, flags: controlFlags))
         unsentOversize = 0
         sndLbb &+= 1
         if controlFlags.contains(.fin) {
@@ -459,6 +470,33 @@ final class ControlBlock {
     private func discardOutOfOrder() {
         outOfOrder.removeAll()
         outOfOrderBytes = 0
+        selectiveBlocks.removeAll()
+    }
+
+    private func recordSelectiveBlock(around index: Int) {
+        guard flags.contains(.selectiveAcknowledgment) else { return }
+        var first = index
+        while first > 0, outOfOrder[first - 1].dataEnd == outOfOrder[first].sequenceNumber {
+            first -= 1
+        }
+        var last = index
+        while last + 1 < outOfOrder.count, outOfOrder[last].dataEnd == outOfOrder[last + 1].sequenceNumber {
+            last += 1
+        }
+        let block = TCPHeader.SelectiveBlock(left: outOfOrder[first].sequenceNumber, right: outOfOrder[last].dataEnd)
+        guard Sequence.lessThan(block.left, block.right) else { return }
+        selectiveBlocks.removeAll { Sequence.lessThan($0.left, block.right) && Sequence.lessThan(block.left, $0.right) }
+        selectiveBlocks.insert(block, at: 0)
+        if selectiveBlocks.count > TCPHeader.Options.maximumSelectiveBlocks {
+            selectiveBlocks.removeLast()
+        }
+    }
+
+    private func trimSelectiveBlocks() {
+        selectiveBlocks.removeAll { Sequence.lessThanOrEqual($0.right, rcvNxt) }
+        for index in selectiveBlocks.indices where Sequence.lessThan(selectiveBlocks[index].left, rcvNxt) {
+            selectiveBlocks[index].left = rcvNxt
+        }
     }
 
     private func bufferOutOfOrder(sequenceNumber: UInt32, payload: UnsafeRawBufferPointer, flags segmentFlags: TCPHeader.Flags) -> Bool {
@@ -479,7 +517,13 @@ final class ControlBlock {
         if index > 0 {
             let previous = outOfOrder[index - 1]
             let previousEnd = (previous.sequenceNumber &- rcvNxt) + previous.tcpLength
-            if previousEnd >= end || previous.hasFIN { return false }
+            if previousEnd >= end {
+                if !bytes.isEmpty {
+                    recordSelectiveBlock(around: index - 1)
+                }
+                return false
+            }
+            if previous.hasFIN { return false }
             if previousEnd > start {
                 bytes = UnsafeRawBufferPointer(rebasing: bytes[Int(previousEnd - start)...])
                 start = previousEnd
@@ -499,12 +543,17 @@ final class ControlBlock {
             end = nextStart
             break
         }
-        guard end > start, outOfOrderBytes + bytes.count <= Int(windowLimit) else { return false }
+        guard end > start else {
+            recordSelectiveBlock(around: index - 1)
+            return false
+        }
+        guard outOfOrderBytes + bytes.count <= Int(windowLimit) else { return false }
         outOfOrder.insert(
             OutOfOrderSegment(sequenceNumber: rcvNxt &+ start, payload: Data(bytes), hasFIN: hasFIN, push: segmentFlags.contains(.psh)),
             at: index
         )
         outOfOrderBytes += bytes.count
+        recordSelectiveBlock(around: index)
         return true
     }
 
@@ -541,6 +590,7 @@ final class ControlBlock {
                 break
             }
         }
+        trimSelectiveBlocks()
         if delivered {
             updateAnnouncedWindow()
             acknowledgmentHeld = false
@@ -576,7 +626,7 @@ final class ControlBlock {
     private func sendEmptyAck(_ stack: Context) {
         let segment = arena.allocate(sequenceNumber: sndNxt, flags: [.ack])
         rcvAnnRightEdge = rcvNxt &+ rcvAnnWnd
-        stack.transmit(segment, acknowledgmentNumber: rcvNxt, window: announcedWindow)
+        stack.transmit(segment, options: TCPHeader.Options(selectiveBlocks: selectiveBlocks), acknowledgmentNumber: rcvNxt, window: announcedWindow)
         flags.remove(.ackNow)
         acknowledgmentHeld = false
     }
@@ -589,10 +639,11 @@ final class ControlBlock {
             rttest = stack.ticks
             rtseq = segment.sequenceNumber
         }
-        let window = segment.options.windowScale != nil ? UInt16(min(rcvAnnWnd, 0xFFFF)) : announcedWindow
+        let synchronizing = segment.flags.contains(.syn)
+        let window = synchronizing ? UInt16(min(rcvAnnWnd, 0xFFFF)) : announcedWindow
         rcvAnnRightEdge = rcvNxt &+ rcvAnnWnd
         acknowledgmentHeld = false
-        stack.transmit(segment, acknowledgmentNumber: rcvNxt, window: window)
+        stack.transmit(segment, options: synchronizing ? synchronizeOptions : TCPHeader.Options(), acknowledgmentNumber: rcvNxt, window: window)
     }
 
     func output() {
@@ -1090,7 +1141,7 @@ final class ControlBlock {
                         received.insert(.gotFin)
                     }
                     if delaysAcknowledgment, !acknowledgmentHeld, state == .established, dataLength >= observedSegmentSize,
-                       segmentFlags.isDisjoint(with: [.psh, .fin]), rcvWnd >= windowMax / 2 {
+                       segmentFlags.isDisjoint(with: [.psh, .fin]), rcvWnd >= windowMax / 2, outOfOrder.isEmpty {
                         acknowledgmentHeld = true
                     } else {
                         flags.insert(.ackNow)

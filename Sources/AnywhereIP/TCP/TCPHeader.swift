@@ -21,13 +21,26 @@ struct TCPHeader: Hashable, Sendable {
         static let urg = Flags(rawValue: 0x20)
     }
 
+    struct SelectiveBlock: Hashable, Sendable {
+        var left: UInt32
+        var right: UInt32
+    }
+
     struct Options: Hashable, Sendable {
+        static let maximumSelectiveBlocks = 4
+
         var maximumSegmentSize: UInt16?
         var windowScale: UInt8?
+        var permitsSelectiveAcknowledgment = false
+        var selectiveBlocks: [SelectiveBlock] = []
 
         init(maximumSegmentSize: UInt16? = nil, windowScale: UInt8? = nil) {
             self.maximumSegmentSize = maximumSegmentSize
             self.windowScale = windowScale
+        }
+
+        init(selectiveBlocks: [SelectiveBlock]) {
+            self.selectiveBlocks = selectiveBlocks
         }
 
         init(parsing bytes: UnsafeRawBufferPointer) {
@@ -47,6 +60,10 @@ struct TCPHeader: Hashable, Sendable {
                     guard index + 3 <= bytes.count, bytes[index + 1] == 3 else { return }
                     windowScale = bytes[index + 2]
                     index += 3
+                case 4:
+                    guard index + 2 <= bytes.count, bytes[index + 1] == 2 else { return }
+                    permitsSelectiveAcknowledgment = true
+                    index += 2
                 default:
                     guard index + 1 < bytes.count else { return }
                     let length = Int(bytes[index + 1])
@@ -57,7 +74,8 @@ struct TCPHeader: Hashable, Sendable {
         }
 
         var encodedLength: Int {
-            (maximumSegmentSize == nil ? 0 : 4) + (windowScale == nil ? 0 : 4)
+            (maximumSegmentSize == nil ? 0 : 4) + (windowScale == nil ? 0 : 4) + (permitsSelectiveAcknowledgment ? 4 : 0)
+                + (selectiveBlocks.isEmpty ? 0 : 4 + selectiveBlocks.count * 8)
         }
 
         func write(to bytes: UnsafeMutableRawBufferPointer) {
@@ -73,6 +91,26 @@ struct TCPHeader: Hashable, Sendable {
                 bytes[offset + 1] = 3
                 bytes[offset + 2] = 3
                 bytes[offset + 3] = windowScale
+                offset += 4
+            }
+            if permitsSelectiveAcknowledgment {
+                bytes[offset] = 1
+                bytes[offset + 1] = 1
+                bytes[offset + 2] = 4
+                bytes[offset + 3] = 2
+                offset += 4
+            }
+            if !selectiveBlocks.isEmpty {
+                bytes[offset] = 1
+                bytes[offset + 1] = 1
+                bytes[offset + 2] = 5
+                bytes[offset + 3] = UInt8(2 + selectiveBlocks.count * 8)
+                offset += 4
+                for block in selectiveBlocks {
+                    bytes.storeBytes(of: block.left.bigEndian, toByteOffset: offset, as: UInt32.self)
+                    bytes.storeBytes(of: block.right.bigEndian, toByteOffset: offset + 4, as: UInt32.self)
+                    offset += 8
+                }
             }
         }
     }

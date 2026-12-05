@@ -22,7 +22,7 @@ final class SegmentArena {
         }
     }
 
-    func allocate(sequenceNumber: UInt32, flags: TCPHeader.Flags, options: TCPHeader.Options = TCPHeader.Options()) -> Segment {
+    func allocate(sequenceNumber: UInt32, flags: TCPHeader.Flags) -> Segment {
         if free == nil {
             grow()
         }
@@ -34,7 +34,6 @@ final class SegmentArena {
         storage.pointee.sequenceNumber = sequenceNumber
         storage.pointee.length = 0
         storage.pointee.flags = flags
-        storage.pointee.options = options
         storage.pointee.payloadSum = 0
         storage.pointee.isQueued = false
         return Segment(storage: storage)
@@ -70,7 +69,7 @@ final class SegmentArena {
                 as: Segment.Storage.self,
                 to: Segment.Storage(
                     next: free, buffer: nil, sequenceNumber: 0, length: 0,
-                    flags: [], options: TCPHeader.Options(), payloadSum: 0, isQueued: false
+                    flags: [], payloadSum: 0, isQueued: false
                 )
             )
         }

@@ -12,7 +12,6 @@ struct Segment: Equatable {
         var sequenceNumber: UInt32
         var length: Int
         var flags: TCPHeader.Flags
-        var options: TCPHeader.Options
         var payloadSum: UInt16
         var isQueued: Bool
     }
@@ -108,10 +107,6 @@ struct Segment: Equatable {
     var flags: TCPHeader.Flags {
         get { storage.pointee.flags }
         nonmutating set { storage.pointee.flags = newValue }
-    }
-
-    var options: TCPHeader.Options {
-        storage.pointee.options
     }
 
     var isQueued: Bool {
